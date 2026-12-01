@@ -283,10 +283,25 @@ function addSoundStickerMetadata(webp, audio) {
   }), 'utf8');
 
   const tiff = Buffer.from([
-    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x41, 0x57, 0x07, 0x00,
-    0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
-    0x00, 0x00,
+    // Cabeçalho TIFF little-endian
+    0x49, 0x49, 0x2a, 0x00,
+    0x08, 0x00, 0x00, 0x00,
+
+    // Quantidade de entradas IFD
+    0x01, 0x00,
+
+    // Tag 0x5741 (Sound Sticker)
+    0x41, 0x57,
+    0x07, 0x00,
+
+    // Tamanho do JSON (será preenchido abaixo)
+    0x00, 0x00, 0x00, 0x00,
+
+    // Offset do JSON: 26 bytes
+    0x1a, 0x00, 0x00, 0x00,
+
+    // Próximo IFD: nenhum
+    0x00, 0x00, 0x00, 0x00,
   ]);
 
   tiff.writeUInt32LE(json.length, 14);
@@ -343,8 +358,15 @@ function addSoundStickerMetadata(webp, audio) {
   riffHeader.write('RIFF', 0, 'ascii');
   riffHeader.writeUInt32LE(body.length, 4);
 
-  return Buffer.concat([riffHeader, body]);
-}
+  console.log('[WEBP] Chunks:', chunks.map(chunk =>
+    chunk.toString('ascii', 0, 4)
+  ));
+
+  console.log('[WEBP] Tamanho original:', webp.length);
+  console.log('[WEBP] Tamanho final:', riffHeader.readUInt32LE(4) + 8);
+
+    return Buffer.concat([riffHeader, body]);
+  }
 
 async function createAudioStreamingSidecar(audioBuffer, audioMessage) {
   if (!audioMessage?.mediaKey || !audioMessage?.fileEncSha256) {
