@@ -1,8 +1,8 @@
-create database stikermaker;
+create database stickermaker;
 
-use stikermaker;
+use stickermaker;
 
-CREATE TABLE stikermaker.stickers (
+CREATE TABLE stickermaker.stickers (
   id INT AUTO_INCREMENT PRIMARY KEY,
   contact_name VARCHAR(255) NOT NULL,
   contact_id VARCHAR(255) NOT NULL,
@@ -14,4 +14,6 @@ CREATE TABLE stikermaker.stickers (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_contact_id ON stikermaker.stickers(contact_id);
+CREATE INDEX idx_contact_id ON stickermaker.stickers(contact_id);
+
+CREATE INDEX idx_contact_created_at ON stickermaker.stickers(contact_id, created_at);

@@ -31,6 +31,7 @@ const MAX_STICKER_BYTES = Math.min(500 * 1024, Number(process.env.MAX_STICKER_BY
 const MAX_AUDIO_BYTES = Number(process.env.MAX_AUDIO_BYTES || 2 * 1024 * 1024);
 const STICKER_SIZE = 512;
 const AUDIO_MIMETYPE = 'audio/ogg; codecs=opus';
+const AUTO_MULTI_STICKER_SECONDS = 30;
 
 await fsp.mkdir(TEMP_DIR, { recursive: true });
 
@@ -94,6 +95,26 @@ async function saveStickerToDB(
       audioFileName ? 1 : 0,
     ]
   );
+}
+
+async function hasRecentSticker(contactId) {
+  const [rows] = await dbPool.execute(
+    `SELECT id
+     FROM stickers
+     WHERE contact_id = ?
+       AND created_at >= DATE_SUB(
+         NOW(),
+         INTERVAL ? SECOND
+       )
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [
+      contactId,
+      AUTO_MULTI_STICKER_SECONDS,
+    ]
+  );
+
+  return rows.length > 0;
 }
 
 async function getStickersByContact(contactId) {
@@ -1566,8 +1587,44 @@ async function handleCommand(sock, message, sender, text) {
     return true;
   }*/
 
-  // Inicia sessão individual.
+  // Inicia sessão individual ou detecta múltiplos automaticamente.
   if (lower === '!sticker') {
+
+    // Verifica se o usuário gerou algum sticker recentemente.
+    const hasRecent = await hasRecentSticker(
+      sender.contactId
+    );
+
+    // Se encontrou um sticker recente, ativa o modo múltiplos.
+    if (hasRecent) {
+
+      waitingForSticker.delete(jid);
+
+      multiStickerSessions.set(jid, {
+        ...createStickerSession(message),
+        queue: [],
+      });
+
+      await sendText(
+        sock,
+        jid,
+        `🤖 Detectei que você acabou de gerar um sticker!
+
+        📦 Modo múltiplos stickers ativado automaticamente.
+
+        Envie agora suas imagens e vídeos.
+        Quando terminar, digite !pronto para processar tudo.`,
+        message
+      );
+
+      console.log(
+        `[AUTO MULTI] ${sender.contactName} (${sender.contactId}) ativou o modo múltiplos automaticamente.`
+      );
+
+      return true;
+    }
+
+    // Caso contrário, mantém o comportamento individual.
     multiStickerSessions.delete(jid);
 
     waitingForSticker.set(
