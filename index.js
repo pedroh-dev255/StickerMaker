@@ -18,6 +18,7 @@ import makeWASocket, {
   prepareWAMessageMedia,
   generateWAMessageFromContent,
   proto,
+  getMediaKeys
 } from '@whiskeysockets/baileys';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -168,6 +169,9 @@ function installSoundStickerPatch() {
           // Campo 24: valor 0, presente na estrutura atual.
           result.uint32((24 << 3) | 0).uint32(0);
 
+          // Campo 25: emoji da figurinha.
+          result.uint32((25 << 3) | 2).string('🔊');
+
           // Campo 26: AudioMessage serializado.
           result.uint32((26 << 3) | 2).bytes(audioBytes);
         }
@@ -245,14 +249,190 @@ function ownJidFor(sock, chatJid) {
     : me.id;
 }
 
+function makeRiffChunk(type, payload) {
+  const header = Buffer.alloc(8);
+  header.write(type, 0, 'ascii');
+  header.writeUInt32LE(payload.length, 4);
+
+  return Buffer.concat([
+    header,
+    payload,
+    payload.length % 2 ? Buffer.alloc(1) : Buffer.alloc(0),
+  ]);
+}
+
+function addSoundStickerMetadata(webp, audio) {
+  if (
+    webp.toString('ascii', 0, 4) !== 'RIFF' ||
+    webp.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    throw new Error('O arquivo da figurinha não é um WebP RIFF válido.');
+  }
+
+  const soundHash = crypto
+    .createHash('sha256')
+    .update(audio)
+    .digest('base64');
+
+  const json = Buffer.from(JSON.stringify({
+    'sticker-pack-id': crypto.randomUUID(),
+    'sticker-pack-name': 'PH Core StickerMaker',
+    'sticker-pack-publisher': 'PH Core',
+    emojis: ['🔊'],
+    'sound-sha256': soundHash,
+  }), 'utf8');
+
+  const tiff = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x41, 0x57, 0x07, 0x00,
+    0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+  ]);
+
+  tiff.writeUInt32LE(json.length, 14);
+
+  const exif = makeRiffChunk(
+    'EXIF',
+    Buffer.concat([tiff, json])
+  );
+
+  const chunks = [];
+  let offset = 12;
+  let vp8xFound = false;
+
+  while (offset + 8 <= webp.length) {
+    const type = webp.toString('ascii', offset, offset + 4);
+    const size = webp.readUInt32LE(offset + 4);
+    const end = offset + 8 + size + (size % 2);
+
+    if (end > webp.length) {
+      throw new Error('Chunk WebP truncado.');
+    }
+
+    if (type !== 'EXIF') {
+      const chunk = Buffer.from(webp.subarray(offset, end));
+
+      if (type === 'VP8X') {
+        chunk[8] |= 0x08;
+        vp8xFound = true;
+      }
+
+      chunks.push(chunk);
+    }
+
+    offset = end;
+  }
+
+  if (offset !== webp.length) {
+    throw new Error('Estrutura RIFF/WebP inválida.');
+  }
+
+  if (!vp8xFound) {
+    throw new Error(
+      'WebP animado sem chunk VP8X; não é possível marcar EXIF.'
+    );
+  }
+
+  const body = Buffer.concat([
+    Buffer.from('WEBP', 'ascii'),
+    ...chunks,
+    exif,
+  ]);
+
+  const riffHeader = Buffer.alloc(8);
+  riffHeader.write('RIFF', 0, 'ascii');
+  riffHeader.writeUInt32LE(body.length, 4);
+
+  return Buffer.concat([riffHeader, body]);
+}
+
+async function createAudioStreamingSidecar(audioBuffer, audioMessage) {
+  if (!audioMessage?.mediaKey || !audioMessage?.fileEncSha256) {
+    throw new Error(
+      'Upload do áudio não retornou mediaKey/fileEncSha256.'
+    );
+  }
+
+  const { iv, cipherKey, macKey } = await getMediaKeys(
+    Buffer.from(audioMessage.mediaKey),
+    'audio'
+  );
+
+  if (!iv || !cipherKey || !macKey) {
+    throw new Error('Não foi possível derivar as chaves do áudio.');
+  }
+
+  const cipher = crypto.createCipheriv(
+    'aes-256-cbc',
+    cipherKey,
+    iv
+  );
+
+  const encrypted = Buffer.concat([
+    cipher.update(audioBuffer),
+    cipher.final(),
+  ]);
+
+  const mac = crypto.createHmac('sha256', macKey)
+    .update(iv)
+    .update(encrypted)
+    .digest()
+    .subarray(0, 10);
+
+  const encryptedHash = crypto.createHash('sha256')
+    .update(encrypted)
+    .update(mac)
+    .digest();
+
+  const expectedHash = Buffer.from(audioMessage.fileEncSha256);
+
+  if (
+    encryptedHash.length !== expectedHash.length ||
+    !crypto.timingSafeEqual(encryptedHash, expectedHash)
+  ) {
+    throw new Error(
+      'O áudio cifrado não corresponde ao upload realizado pelo WhatsApp.'
+    );
+  }
+
+  const parts = [];
+
+  for (let start = 0; start < encrypted.length; start += 64 * 1024) {
+    const previous = start === 0
+      ? iv
+      : encrypted.subarray(start - 16, start);
+
+    const chunk = encrypted.subarray(start, start + 64 * 1024);
+
+    parts.push(
+      crypto.createHmac('sha256', macKey)
+        .update(previous)
+        .update(chunk)
+        .digest()
+        .subarray(0, 10)
+    );
+  }
+
+  return Buffer.concat(parts);
+}
+
 async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
   const upload = {
     upload: sock.waUploadToServer,
   };
 
+  const audioBuffer = await fsp.readFile(oggPath);
+  const originalWebp = await fsp.readFile(webpPath);
+
+  // Adiciona EXIF e hash do áudio à figurinha.
+  const soundWebp = addSoundStickerMetadata(
+    originalWebp,
+    audioBuffer
+  );
+
   const audioUpload = await prepareWAMessageMedia(
     {
-      audio: await fsp.readFile(oggPath),
+      audio: audioBuffer,
       mimetype: AUDIO_MIMETYPE,
       ptt: false,
     },
@@ -261,13 +441,19 @@ async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
 
   const stickerUpload = await prepareWAMessageMedia(
     {
-      sticker: await fsp.readFile(webpPath),
+      sticker: soundWebp,
       isAnimated: true,
     },
     upload
   );
 
   const a = audioUpload.audioMessage;
+
+  // Gera o streamingSidecar do áudio.
+  a.streamingSidecar = await createAudioStreamingSidecar(
+    audioBuffer,
+    a
+  );
 
   const duration = Math.max(
     1,
@@ -285,6 +471,7 @@ async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
     .finish();
 
   const sticker = stickerUpload.stickerMessage;
+
   const dimensions = await new Promise((resolve, reject) => {
     const child = spawn(FFPROBE, [
       '-v', 'error',
@@ -301,11 +488,14 @@ async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
 
     child.on('close', code => {
       if (code !== 0) {
-        return reject(new Error('Falha ao obter dimensões do sticker.'));
+        return reject(
+          new Error('Falha ao obter dimensões do sticker.')
+        );
       }
 
       try {
         const stream = JSON.parse(output).streams[0];
+
         resolve({
           width: stream.width,
           height: stream.height,
@@ -561,11 +751,13 @@ async function convertVideoToSticker(input, webpOutput, audioOutput) {
       '-t', String(duration),
       '-vn',
       '-map', '0:a:0',
-      '-c:a', 'libopus',
-      '-b:a', process.env.AUDIO_BITRATE || '32k',
-      '-ar', '48000',
       '-ac', '1',
-      '-application', 'voip',
+      '-ar', '48000',
+      '-af', 'aresample=async=1:first_pts=0',
+      '-c:a', 'libopus',
+      '-b:a', process.env.AUDIO_BITRATE || '64k',
+      '-application', 'audio',
+      '-map_metadata', '-1',
       '-f', 'ogg',
       audioOutput,
     ]);
