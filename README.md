@@ -145,7 +145,7 @@ DB_HOST=localhost
 DB_PORT=3306
 DB_USER=root
 DB_PASS=sua_senha
-DB_NAME=whatsapp_bot
+DB_NAME=stickermaker
 DB_CONNECTION_LIMIT=10
 ```
 

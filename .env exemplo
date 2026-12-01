@@ -1,5 +1,21 @@
-#MYSQL
+# MYSQL
+
 DB_HOST=localhost
 DB_USER=root
 DB_PASS=
-DB_NAME=stikermaker
+DB_NAME=stickermaker
+DB_CONNECTION_LIMIT=10
+
+# Sessão e logs
+
+SESSION_DIR=baileys_auth
+LOG_LEVEL=info
+
+# Processamento de mídia
+
+FFMPEG_PATH=ffmpeg
+FFPROBE_PATH=ffprobe
+MAX_VIDEO_SECONDS=25
+MAX_STICKER_BYTES=512000
+MAX_AUDIO_BYTES=2097152
+AUDIO_BITRATE=32k
