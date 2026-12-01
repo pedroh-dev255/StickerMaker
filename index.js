@@ -12,6 +12,7 @@ import pino from 'pino';
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
+  fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   prepareWAMessageMedia,
@@ -1645,18 +1646,31 @@ async function startBot() {
   let version;
 
   try {
-    const latest = await fetchLatestBaileysVersion();
+    const latest = await fetchLatestWaWebVersion();
 
     version = latest.version;
 
     console.log(
-      `📱 WhatsApp Web version: ${version.join('.')}`
+      `📱 WhatsApp Web versão atual: ${version.join('.')}`
     );
   } catch (error) {
     console.warn(
-      'Não foi possível consultar a versão mais recente; usando padrão da biblioteca:',
+      'Falha ao consultar versão do WhatsApp Web:',
       error.message
     );
+
+    try {
+      const latest = await fetchLatestBaileysVersion();
+
+      if (latest.isLatest) {
+        version = latest.version;
+      }
+    } catch (fallbackError) {
+      console.error(
+        'Falha ao consultar versão do Baileys:',
+        fallbackError.message
+      );
+    }
   }
 
   const sock = makeWASocket({
