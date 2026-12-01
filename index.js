@@ -123,6 +123,9 @@ async function getStickerCounts(contactId) {
 
 const pendingStickerAudio = new Map();
 const PATCHED = Symbol.for('phcore.baileys.sound-sticker-patched');
+const MESSAGE_PATCHED = Symbol.for(
+  'phcore.baileys.sound-sticker-message-patched'
+);
 
 const keyOf = hash => Buffer.from(hash).toString('base64');
 
@@ -134,42 +137,105 @@ function detachStickerAudio(fileSha256) {
   pendingStickerAudio.delete(keyOf(fileSha256));
 }
 
+
 function installSoundStickerPatch() {
   const StickerMessage = proto.Message.StickerMessage;
+  const Message = proto.Message;
 
-  if (!StickerMessage?.encode) {
+  if (!StickerMessage?.encode || !Message?.encode) {
     throw new Error(
-      'Baileys não expôs proto.Message.StickerMessage.encode'
+      'Baileys não expôs os encoders necessários para Sound Sticker.'
     );
   }
 
-  if (StickerMessage.encode[PATCHED]) return;
+  // Patch do StickerMessage: adiciona os campos 24 e 26.
+  if (!StickerMessage.encode[PATCHED]) {
+    const originalStickerEncode = StickerMessage.encode;
 
-  const originalEncode = StickerMessage.encode;
-
-  const patchedEncode = function (message, writer) {
-    const result = originalEncode.call(this, message, writer);
-
-    if (message?.fileSha256) {
-      const audioBytes = pendingStickerAudio.get(
-        keyOf(message.fileSha256)
+    const patchedStickerEncode = function (message, writer) {
+      const result = originalStickerEncode.call(
+        this,
+        message,
+        writer
       );
 
-      if (audioBytes) {
-        result.uint32((26 << 3) | 2).bytes(audioBytes);
+      if (message?.fileSha256) {
+        const audioBytes = pendingStickerAudio.get(
+          keyOf(message.fileSha256)
+        );
+
+        if (audioBytes) {
+          // Campo 24: valor 0, presente na estrutura atual.
+          result.uint32((24 << 3) | 0).uint32(0);
+
+          // Campo 26: AudioMessage serializado.
+          result.uint32((26 << 3) | 2).bytes(audioBytes);
+        }
       }
-    }
 
-    return result;
-  };
+      return result;
+    };
 
-  patchedEncode[PATCHED] = true;
-  StickerMessage.encode = patchedEncode;
+    patchedStickerEncode[PATCHED] = true;
+    StickerMessage.encode = patchedStickerEncode;
+  }
+
+  // Patch da Message: cria o envelope externo 134 -> 1.
+  if (!Message.encode[MESSAGE_PATCHED]) {
+    const originalMessageEncode = Message.encode;
+
+    const patchedMessageEncode = function (message, writer) {
+      const sticker = message?.stickerMessage;
+
+      const audioBytes = sticker?.fileSha256
+        ? pendingStickerAudio.get(keyOf(sticker.fileSha256))
+        : null;
+
+      // Mensagens normais continuam usando o encoder original.
+      if (!audioBytes) {
+        return originalMessageEncode.call(this, message, writer);
+      }
+
+      // Mantém os demais campos da mensagem fora do envelope.
+      const outerMessage = { ...message };
+      delete outerMessage.stickerMessage;
+
+      const output = originalMessageEncode.call(
+        this,
+        outerMessage,
+        writer
+      );
+
+      // Cria a mensagem interna contendo o StickerMessage.
+      // O patch anterior adicionará o áudio no campo 26.
+      const innerBytes = originalMessageEncode.call(
+        this,
+        {
+          stickerMessage: sticker,
+        }
+      ).finish();
+
+      // Message.audioStickerMessage:
+      // campo 134 -> FutureProofMessage.message (campo 1).
+      output
+        .uint32((134 << 3) | 2)
+        .fork()
+        .uint32((1 << 3) | 2)
+        .bytes(innerBytes)
+        .ldelim();
+
+      return output;
+    };
+
+    patchedMessageEncode[MESSAGE_PATCHED] = true;
+    Message.encode = patchedMessageEncode;
+  }
 
   console.log(
-    '🔊 Patch experimental Sound Sticker instalado (campo 26)'
+    '🔊 Patch Sound Sticker instalado (campos 134, 24 e 26)'
   );
 }
+
 
 function ownJidFor(sock, chatJid) {
   const me = sock.user || {};
@@ -188,7 +254,7 @@ async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
     {
       audio: await fsp.readFile(oggPath),
       mimetype: AUDIO_MIMETYPE,
-      seconds: await getDuration(oggPath),
+      ptt: false,
     },
     upload
   );
@@ -209,17 +275,9 @@ async function sendSoundSticker(sock, jid, webpPath, oggPath, quoted) {
   );
 
   const audioProto = proto.Message.AudioMessage.create({
-    url: a.url,
-    mimetype: AUDIO_MIMETYPE,
-    fileSha256: a.fileSha256,
-    fileLength: a.fileLength,
+    ...a,
     seconds: duration,
-    ptt: true,
-    mediaKey: a.mediaKey,
-    fileEncSha256: a.fileEncSha256,
-    directPath: a.directPath,
-    mediaKeyTimestamp:
-      a.mediaKeyTimestamp || Math.floor(Date.now() / 1000),
+    ptt: false,
   });
 
   const audioBytes = proto.Message.AudioMessage
@@ -513,6 +571,10 @@ async function convertVideoToSticker(input, webpOutput, audioOutput) {
     ]);
 
     const audioStat = await fsp.stat(audioOutput);
+   
+    console.log(
+      `[AUDIO] OGG gerado: ${(audioStat.size / 1024).toFixed(1)} KB`
+    );
 
     if (audioStat.size > MAX_AUDIO_BYTES) {
       throw new Error(
